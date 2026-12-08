@@ -1,0 +1,137 @@
+"""Fit the Set A full-history Gaussian HMM baseline.
+
+This produces hindsight regime labels for use as research ground truth. It is
+not a live/causal regime detector.
+
+Input:  data/processed/set_a_returns.csv
+Output: results/set_a/
+"""
+from pathlib import Path
+import argparse
+import joblib
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from hmmlearn.hmm import GaussianHMM
+from sklearn.preprocessing import StandardScaler
+
+FEATURE_COLUMNS = ["log_return", "volatility_5", "volatility_21", "volatility_63"]
+REGIME_NAMES = ["calm", "neutral", "violent"]
+
+
+def fit_hmm(features: pd.DataFrame, random_state: int = 42):
+    valid = features["feature_valid"].fillna(False)
+    X = features.loc[valid, FEATURE_COLUMNS].to_numpy(dtype=float)
+    if len(X) < 100:
+        raise ValueError(f"Only {len(X)} valid rows; not enough observations for HMM.")
+
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X)
+
+    model = GaussianHMM(
+        n_components=3,
+        covariance_type="diag",
+        n_iter=500,
+        tol=1e-4,
+        min_covar=1e-5,
+        random_state=random_state,
+    )
+    model.fit(X_scaled)
+    states = model.predict(X_scaled)
+    posterior = model.predict_proba(X_scaled)
+
+    # Give arbitrary HMM state IDs stable economic names by mean 20-day volatility.
+    mean_vol = pd.Series(
+        features.loc[valid, "volatility_21"].to_numpy()
+    ).groupby(states).mean()
+    ordered_states = mean_vol.sort_values().index.tolist()
+    state_to_regime = {
+        state: REGIME_NAMES[rank] for rank, state in enumerate(ordered_states)
+    }
+
+    labelled = features.copy()
+    labelled["hmm_state"] = pd.Series(pd.NA, index=labelled.index, dtype="Int64")
+    labelled["hmm_regime"] = pd.NA
+    labelled.loc[valid, "hmm_state"] = states
+    labelled.loc[valid, "hmm_regime"] = [state_to_regime[s] for s in states]
+
+    for state in range(3):
+        labelled[f"posterior_state_{state}"] = np.nan
+    labelled.loc[valid, [f"posterior_state_{i}" for i in range(3)]] = posterior
+
+    return labelled, model, scaler, state_to_regime
+
+
+def save_outputs(labelled, model, scaler, state_to_regime, output: Path):
+    output.mkdir(parents=True, exist_ok=True)
+    labelled.to_csv(output / "hmm_ground_truth.csv", index=False)
+
+    valid = labelled["hmm_regime"].notna()
+    fitted = labelled.loc[valid]
+    profile = fitted.groupby("hmm_regime").agg(
+        observations=("log_return", "size"),
+        mean_return=("log_return", "mean"),
+        return_std=("log_return", "std"),
+        mean_volatility_21=("volatility_21", "mean"),
+        median_volatility_21=("volatility_21", "median"),
+    )
+    profile.to_csv(output / "regime_profiles.csv")
+    pd.DataFrame(
+        model.transmat_,
+        index=[f"state_{i}" for i in range(3)],
+        columns=[f"state_{i}" for i in range(3)],
+    ).to_csv(output / "transition_matrix.csv")
+
+    fig, ax = plt.subplots(figsize=(14, 5))
+    palette = {"calm": "tab:blue", "neutral": "tab:orange", "violent": "tab:red"}
+    for regime, group in fitted.groupby("hmm_regime"):
+        ax.scatter(group["date"], group["close"], s=5,
+                   color=palette[regime], label=regime, alpha=0.8)
+    ax.set(title="KSE-100: full-history HMM regimes (hindsight labels)",
+           xlabel="Date", ylabel="Close")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(output / "regime_timeline.png", dpi=160)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    fitted.boxplot(column="volatility_10", by="hmm_regime", ax=ax, grid=False)
+    ax.set(title="20-day volatility by HMM regime",
+           xlabel="HMM regime", ylabel="20-day volatility")
+    fig.suptitle("")
+    fig.tight_layout()
+    fig.savefig(output / "regime_volatility_profiles.png", dpi=160)
+    plt.close(fig)
+
+    joblib.dump(
+        {
+            "model": model,
+            "scaler": scaler,
+            "feature_columns": FEATURE_COLUMNS,
+            "state_to_regime": state_to_regime,
+            "note": "Full-history Viterbi labels are hindsight-only ground truth.",
+        },
+        output / "hmm_model.joblib",
+    )
+    return profile
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    repo_root = Path(__file__).resolve().parents[1]
+    parser.add_argument("--input", default=str(repo_root / "data/processed/set_a_returns.csv"))
+    parser.add_argument("--output", default=str(repo_root / "results/set_a"))
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    features = pd.read_csv(args.input, parse_dates=["date"])
+    labelled, model, scaler, mapping = fit_hmm(features, args.seed)
+    profile = save_outputs(labelled, model, scaler, mapping, Path(args.output))
+    print("HMM regime profile:")
+    print(profile.round(6).to_string())
+    print(f"Outputs saved to: {args.output}")
+    print("Reminder: these full-history labels are a hindsight benchmark, not live predictions.")
+
+
+if __name__ == "__main__":
+    main()

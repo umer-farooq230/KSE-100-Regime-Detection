@@ -1,40 +1,61 @@
-#Set A: return-based features from KSE-100 closes only
+"""Build Set A return/volatility features from processed OHLCV.
+
+Input:  data/processed/ohlcv_clean.csv
+Output: data/processed/set_a_returns.csv
+
+Set A intentionally uses OHLCV-derived price behaviour only. Volume is retained
+in the processed table for later feature sets, but is not used in Set A.
+"""
+from pathlib import Path
+import argparse
 import numpy as np
 import pandas as pd
 
-from config import (CLOSE_COL, DATE_COL, DRAWDOWN_WINDOW, MEAN_WINDOWS,
-                    VOL_WINDOWS, ZSCORE_WINDOW)
+FEATURE_COLUMNS = ["log_return", "volatility_5", "volatility_21", "volatility_63"]
 
 
-def build(prices: pd.DataFrame) -> pd.DataFrame:
-    df = prices[[DATE_COL, CLOSE_COL]].copy()
-    df[DATE_COL] = pd.to_datetime(df[DATE_COL])
-    df = df.sort_values(DATE_COL).set_index(DATE_COL)
+def build_features(data: pd.DataFrame) -> pd.DataFrame:
+    features = data[["date", "close", "gap_days", "ohlc_valid",
+                     "price_floor_period"]].copy()
+    features["log_return"] = np.log(features["close"]).diff()
 
-    close = df[CLOSE_COL]
-    ret = np.log(close).diff()
-    out = pd.DataFrame(index=df.index)
+    # A missing close marks an invalid row, excluded historical interval or
+    # long calendar gap. Do not calculate a return across that interruption.
+    invalid_current = features["close"].isna()
+    invalid_previous = features["close"].shift().isna()
+    features.loc[invalid_current | invalid_previous, "log_return"] = np.nan
 
-    out["ret_1d"] = ret
-    out["abs_ret_1d"] = ret.abs()
+    for window in (5, 21, 63):
+        features[f"volatility_{window}"] = features["log_return"].rolling(
+            window=window, min_periods=window
+        ).std()
 
-    for w in VOL_WINDOWS:
-        out[f"vol_{w}d"] = ret.rolling(w).std()
-    for w in MEAN_WINDOWS:
-        out[f"mean_ret_{w}d"] = ret.rolling(w).mean()
+    features["feature_valid"] = (
+        features[FEATURE_COLUMNS].notna().all(axis=1)
+        & features["ohlc_valid"].fillna(False)
+        & ~features["price_floor_period"].fillna(False)
+    )
+    return features
 
-    # Volatility acceleration: short vs long vol (spikes show up here first)
-    out["vol_ratio_5_21"] = out["vol_5d"] / out["vol_21d"]
 
-    # Return z-score vs trailing distribution
-    mu = ret.rolling(ZSCORE_WINDOW).mean()
-    sd = ret.rolling(ZSCORE_WINDOW).std()
-    out["ret_zscore"] = (ret - mu) / sd
+def main():
+    parser = argparse.ArgumentParser()
+    repo_root = Path(__file__).resolve().parents[1]
+    parser.add_argument("--input", default=str(repo_root / "data/processed/ohlcv_clean.csv"))
+    parser.add_argument("--output", default=str(repo_root / "data/processed/set_a_returns.csv"))
+    args = parser.parse_args()
 
-    # Drawdown from trailing high
-    out["drawdown"] = close / close.rolling(DRAWDOWN_WINDOW).max() - 1.0
+    data = pd.read_csv(args.input, parse_dates=["date"])
+    features = build_features(data)
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    features.to_csv(output, index=False)
 
-    # Trailing skew of returns (tail asymmetry)
-    out["skew_21d"] = ret.rolling(21).skew()
+    print(f"Feature rows: {len(features):,}")
+    print(f"Usable rows: {int(features['feature_valid'].sum()):,}")
+    print(f"Features: {FEATURE_COLUMNS}")
+    print(f"Saved: {output}")
 
-    return out.replace([np.inf, -np.inf], np.nan)
+
+if __name__ == "__main__":
+    main()
