@@ -62,12 +62,18 @@ def fit_hmm(features: pd.DataFrame, random_state: int = 42):
     return labelled, model, scaler, state_to_regime
 
 
-def save_outputs(labelled, model, scaler, state_to_regime, output: Path):
+def save_outputs(labelled, model, scaler, state_to_regime, output: Path, labelled_path: Path):
     output.mkdir(parents=True, exist_ok=True)
     labelled.to_csv(output / "hmm_ground_truth.csv", index=False)
 
     valid = labelled["hmm_regime"].notna()
     fitted = labelled.loc[valid]
+
+    # Lean labelled table: the input for the models in src/models.py.
+    lean = fitted[["date", "close", *FEATURE_COLUMNS, "hmm_regime"]].copy()
+    lean["regime_id"] = lean["hmm_regime"].map({n: i for i, n in enumerate(REGIME_NAMES)})
+    labelled_path.parent.mkdir(parents=True, exist_ok=True)
+    lean.to_csv(labelled_path, index=False)
     profile = fitted.groupby("hmm_regime").agg(
         observations=("log_return", "size"),
         mean_return=("log_return", "mean"),
@@ -95,9 +101,9 @@ def save_outputs(labelled, model, scaler, state_to_regime, output: Path):
     plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(8, 5))
-    fitted.boxplot(column="volatility_10", by="hmm_regime", ax=ax, grid=False)
-    ax.set(title="20-day volatility by HMM regime",
-           xlabel="HMM regime", ylabel="20-day volatility")
+    fitted.boxplot(column="volatility_21", by="hmm_regime", ax=ax, grid=False)
+    ax.set(title="21-day volatility by HMM regime",
+           xlabel="HMM regime", ylabel="21-day volatility")
     fig.suptitle("")
     fig.tight_layout()
     fig.savefig(output / "regime_volatility_profiles.png", dpi=160)
@@ -121,12 +127,13 @@ def main():
     repo_root = Path(__file__).resolve().parents[1]
     parser.add_argument("--input", default=str(repo_root / "data/processed/set_a_returns.csv"))
     parser.add_argument("--output", default=str(repo_root / "results/set_a"))
+    parser.add_argument("--labelled-output", default=str(repo_root / "data/processed/set_a_labelled.csv"))
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     features = pd.read_csv(args.input, parse_dates=["date"])
     labelled, model, scaler, mapping = fit_hmm(features, args.seed)
-    profile = save_outputs(labelled, model, scaler, mapping, Path(args.output))
+    profile = save_outputs(labelled, model, scaler, mapping, Path(args.output), Path(args.labelled_output))
     print("HMM regime profile:")
     print(profile.round(6).to_string())
     print(f"Outputs saved to: {args.output}")

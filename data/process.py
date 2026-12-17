@@ -10,6 +10,8 @@ import pandas as pd
 
 PRICE_FLOOR_START = "2008-08-28"
 PRICE_FLOOR_END = "2008-12-15"
+OHLC_TOL = 0.005    # all 53 OHLC inconsistencies in the SCSTrade file are < 0.5% of price
+MAX_GAP_DAYS = 14   # longest gap in the file is 11 days: Eid and other exchange closures
 
 
 def load_raw(path: str | Path) -> pd.DataFrame:
@@ -35,24 +37,31 @@ def load_raw(path: str | Path) -> pd.DataFrame:
     return df
 
 
-def process_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
-    data = df.copy()
+def process_ohlcv(df: pd.DataFrame, max_gap_days: int = MAX_GAP_DAYS) -> pd.DataFrame:
+    # 2024-01-07 is a Sunday row with a corrupted close (+20%, reverted next day).
+    data = df[df["date"].dt.dayofweek < 5].reset_index(drop=True)
+    data.loc[data["open"] <= 0, "open"] = np.nan  # 4 rows in Jan 2004 have a zero open
+
+    top = data[["open", "close", "low"]].max(axis=1)
+    bottom = data[["open", "close", "high"]].min(axis=1)
     data["ohlc_valid"] = (
-        data[["open", "high", "low", "close"]].notna().all(axis=1)
-        & (data[["open", "high", "low", "close"]] > 0).all(axis=1)
-        & (data["high"] >= data[["open", "close", "low"]].max(axis=1))
-        & (data["low"] <= data[["open", "close", "high"]].min(axis=1))
+        data[["high", "low", "close"]].notna().all(axis=1)
+        & (data[["high", "low", "close"]] > 0).all(axis=1)
+        & (data["high"] >= top * (1 - OHLC_TOL))
+        & (data["low"] <= bottom * (1 + OHLC_TOL))
     )
     data["gap_days"] = data["date"].diff().dt.days
     data["price_floor_period"] = data["date"].between(
         PRICE_FLOOR_START, PRICE_FLOOR_END
     )
 
-    # Keep source rows for auditability. Invalid OHLC rows remain in the file,
-    # but close is nulled so downstream return features cannot use them.
+    # Keep source rows for auditability. Close is nulled where it cannot be
+    # trusted, so downstream return features never span those rows. Holiday
+    # gaps up to max_gap_days are flagged in gap_days but kept: they are real
+    # closures, and nulling them would restart every rolling window.
     data.loc[~data["ohlc_valid"], "close"] = np.nan
     data.loc[data["price_floor_period"], "close"] = np.nan
-    data.loc[data["gap_days"] > 5, "close"] = np.nan
+    data.loc[data["gap_days"] > max_gap_days, "close"] = np.nan
 
     return data
 
